@@ -1,0 +1,28 @@
+{
+  "case": "naca2412_viscous_alpha4",
+  "oper_point": {
+    "alpha": 4.0,
+    "cd": 0.00693,
+    "cdf": 0.00463,
+    "cdp": 0.0023,
+    "cl": 0.7146,
+    "cm": -0.0573
+  },
+  "polar": {
+    "mach": 0.0,
+    "name": "NACA 2412",
+    "ncrit": 9.0,
+    "points": [
+      {
+        "alpha": 4.0,
+        "bot_xtr": 1.0,
+        "cd": 0.00693,
+        "cdp": 0.0023,
+        "cl": 0.7146,
+        "cm": -0.0573,
+        "top_xtr": 0.398
+      }
+    ],
+    "reynolds": 1000000.0
+  }
+}

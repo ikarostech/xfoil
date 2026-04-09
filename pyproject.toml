@@ -1,0 +1,27 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "python-xfoil"
+version = "0.1.0"
+description = "Pure Python XFOIL airfoil analysis toolkit."
+readme = "README.md"
+requires-python = ">=3.11"
+authors = [
+  { name = "OpenAI Codex" }
+]
+license = { text = "GPL-2.0-or-later" }
+keywords = ["xfoil", "aerodynamics", "airfoil", "panel-method"]
+classifiers = [
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3 :: Only",
+  "License :: OSI Approved :: GNU General Public License v2 or later (GPLv2+)",
+  "Topic :: Scientific/Engineering :: Physics",
+]
+
+[project.scripts]
+xfoil = "xfoil.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["xfoil*"]
