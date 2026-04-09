@@ -1,10 +1,11 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import lru_cache
 import math
+import numpy as np
 
-from ..airfoil import Airfoil
-from ..solver import _build_panels, _integrate_panel
+from ..solver import GAUSS_ABSCISSAE, GAUSS_WEIGHTS
 from .geometry import CurrentAirfoil
 
 
@@ -84,6 +85,103 @@ class BoundaryLayerVelocity:
     uinv_bottom: tuple[float, ...]
     uinv_a_top: tuple[float, ...]
     uinv_a_bottom: tuple[float, ...]
+
+
+@dataclass(frozen=True)
+class PanelInfluenceCache:
+    sample_x: np.ndarray
+    sample_y: np.ndarray
+    weighted_scale: np.ndarray
+    panel_mask: np.ndarray
+
+
+@lru_cache(maxsize=None)
+def _panel_influence_cache(current: CurrentAirfoil) -> PanelInfluenceCache:
+    x = np.asarray(current.x, dtype=float)
+    y = np.asarray(current.y, dtype=float)
+    xa = x[:-1]
+    ya = y[:-1]
+    xb = x[1:]
+    yb = y[1:]
+    dx = xb - xa
+    dy = yb - ya
+    length = np.hypot(dx, dy)
+    panel_mask = length > 1.0e-12
+    if not np.any(panel_mask):
+        raise ValueError("airfoil does not contain any valid panels")
+
+    xa = xa[panel_mask]
+    ya = ya[panel_mask]
+    dx = dx[panel_mask]
+    dy = dy[panel_mask]
+    length = length[panel_mask]
+
+    half = 0.5 * length
+    tx = dx / length
+    ty = dy / length
+    abscissae = np.asarray(GAUSS_ABSCISSAE, dtype=float)
+    weights = np.asarray(GAUSS_WEIGHTS, dtype=float)
+    s = half[:, None] * (abscissae[None, :] + 1.0)
+    sample_x = xa[:, None] + tx[:, None] * s
+    sample_y = ya[:, None] + ty[:, None] * s
+    weighted_scale = half[:, None] * weights[None, :] / (2.0 * math.pi)
+    return PanelInfluenceCache(
+        sample_x=sample_x,
+        sample_y=sample_y,
+        weighted_scale=weighted_scale,
+        panel_mask=panel_mask,
+    )
+
+
+def _panel_strengths(gamma: tuple[float, ...], panel_mask: np.ndarray) -> np.ndarray:
+    gamma_values = np.asarray(gamma, dtype=float)
+    strengths = 0.5 * (gamma_values[:-1] + gamma_values[1:])
+    return strengths[panel_mask]
+
+
+def _panel_influence_matrices(
+    cache: PanelInfluenceCache,
+    x: tuple[float, ...] | list[float] | np.ndarray,
+    y: tuple[float, ...] | list[float] | np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    x_values = np.atleast_1d(np.asarray(x, dtype=float))
+    y_values = np.atleast_1d(np.asarray(y, dtype=float))
+    if x_values.shape != y_values.shape:
+        raise ValueError("x and y inputs must have matching shapes")
+
+    rx = x_values[:, None, None] - cache.sample_x[None, :, :]
+    ry = y_values[:, None, None] - cache.sample_y[None, :, :]
+    radius_sq = np.maximum(rx * rx + ry * ry, 1.0e-14)
+    influence_x = np.sum((-ry / radius_sq) * cache.weighted_scale[None, :, :], axis=2)
+    influence_y = np.sum((rx / radius_sq) * cache.weighted_scale[None, :, :], axis=2)
+    return influence_x, influence_y
+
+
+def _velocity_from_strengths_batch(
+    cache: PanelInfluenceCache,
+    strengths: np.ndarray,
+    x: tuple[float, ...] | list[float] | np.ndarray,
+    y: tuple[float, ...] | list[float] | np.ndarray,
+    alpha_deg: float,
+    qinf: float = 1.0,
+) -> tuple[np.ndarray, np.ndarray]:
+    influence_x, influence_y = _panel_influence_matrices(cache, x, y)
+    alpha = math.radians(alpha_deg)
+    ux = qinf * math.cos(alpha) + influence_x @ strengths
+    uy = qinf * math.sin(alpha) + influence_y @ strengths
+    return ux, uy
+
+
+def _velocity_from_strengths(
+    cache: PanelInfluenceCache,
+    strengths: np.ndarray,
+    x: float,
+    y: float,
+    alpha_deg: float,
+    qinf: float = 1.0,
+) -> tuple[float, float]:
+    ux, uy = _velocity_from_strengths_batch(cache, strengths, (x,), (y,), alpha_deg=alpha_deg, qinf=qinf)
+    return float(ux[0]), float(uy[0])
 
 
 def apcalc(current: CurrentAirfoil, sharp: bool = False) -> tuple[float, ...]:
@@ -210,20 +308,19 @@ def ggcalc(current: CurrentAirfoil) -> UnitVorticitySolution:
     apanel = apcalc(current)
     te = tecalc(current)
 
-    aij = [[0.0] * (n + 1) for _ in range(n + 1)]
-    rhs_u = [0.0] * (n + 1)
-    rhs_v = [0.0] * (n + 1)
+    aij = np.zeros((n + 1, n + 1), dtype=float)
+    rhs_u = np.zeros(n + 1, dtype=float)
+    rhs_v = np.zeros(n + 1, dtype=float)
 
     for i in range(n):
         dzdg, _, _ = _psilin_vortex_only_dzdg(current, apanel, i, te)
-        for j in range(n):
-            aij[i][j] = dzdg[j]
-        aij[i][n] = -1.0
+        aij[i, :n] = dzdg
+        aij[i, n] = -1.0
         rhs_u[i] = -current.y[i]
         rhs_v[i] = current.x[i]
 
-    aij[n][0] = 1.0
-    aij[n][n - 1] = 1.0
+    aij[n, 0] = 1.0
+    aij[n, n - 1] = 1.0
 
     from ..solver import _solve_linear_system
 
@@ -283,10 +380,6 @@ def setexp(ds1: float, smax: float, nn: int) -> tuple[float, ...]:
     return tuple(values)
 
 
-def _current_to_airfoil(current: CurrentAirfoil) -> Airfoil:
-    return Airfoil(name=current.name, coordinates=tuple(zip(current.x, current.y)))
-
-
 def _velocity_from_gamma_distribution(
     current: CurrentAirfoil,
     gamma: tuple[float, ...],
@@ -295,32 +388,9 @@ def _velocity_from_gamma_distribution(
     alpha_deg: float,
     qinf: float = 1.0,
 ) -> tuple[float, float]:
-    airfoil = _current_to_airfoil(current)
-    panels = _build_panels(airfoil)
-    alpha = math.radians(alpha_deg)
-    ux = qinf * math.cos(alpha)
-    uy = qinf * math.sin(alpha)
-    for panel, g0, g1 in zip(panels, gamma, gamma[1:] + gamma[:1]):
-        strength = 0.5 * (g0 + g1)
-        ux += strength * _integrate_panel(panel, x, y, 1.0, 0.0, True)
-        uy += strength * _integrate_panel(panel, x, y, 0.0, 1.0, True)
-    return ux, uy
-
-
-def _wake_tangential_velocity(
-    current: CurrentAirfoil,
-    wake: WakeTrajectory,
-    gamma: tuple[float, ...],
-    index: int,
-    alpha_deg: float,
-    qinf: float = 1.0,
-) -> float:
-    x = wake.x[index]
-    y = wake.y[index]
-    ux, uy = _velocity_from_gamma_distribution(current, gamma, x, y, alpha_deg=alpha_deg, qinf=qinf)
-    tx = -wake.ny[index]
-    ty = wake.nx[index]
-    return ux * tx + uy * ty
+    cache = _panel_influence_cache(current)
+    strengths = _panel_strengths(gamma, cache.panel_mask)
+    return _velocity_from_strengths(cache, strengths, x, y, alpha_deg=alpha_deg, qinf=qinf)
 
 
 def xywake(
@@ -333,6 +403,8 @@ def xywake(
     if nw is None:
         nw = len(current.x) // 8 + 2
 
+    cache = _panel_influence_cache(current)
+    strengths = _panel_strengths(gamma, cache.panel_mask)
     ds1 = 0.5 * ((current.s[1] - current.s[0]) + (current.s[-1] - current.s[-2]))
     snew = setexp(ds1, wakelen * current.chord, nw)
 
@@ -347,7 +419,7 @@ def xywake(
     y = [yte + 1.0e-4 * nx[0]]
     s = [current.s[-1]]
 
-    ux, uy = _velocity_from_gamma_distribution(current, gamma, x[0], y[0], alpha_deg)
+    ux, uy = _velocity_from_strengths(cache, strengths, x[0], y[0], alpha_deg=alpha_deg)
     umod = math.hypot(ux, uy)
     if umod <= 1.0e-12:
         raise ValueError("wake velocity collapsed at trailing edge")
@@ -361,7 +433,7 @@ def xywake(
         s.append(s[-1] + ds)
         if iw == nw - 1:
             continue
-        ux, uy = _velocity_from_gamma_distribution(current, gamma, x[iw], y[iw], alpha_deg)
+        ux, uy = _velocity_from_strengths(cache, strengths, x[iw], y[iw], alpha_deg=alpha_deg)
         umod = math.hypot(ux, uy)
         nx.append(uy / umod)
         ny.append(-ux / umod)
@@ -381,9 +453,16 @@ def qiset(solution: UnitVorticitySolution, alpha_deg: float) -> tuple[tuple[floa
 def qwcalc(current: CurrentAirfoil, wake: WakeTrajectory, solution: UnitVorticitySolution) -> WakeVelocitySolution:
     qinvu_u = [solution.gamu_u[-1]]
     qinvu_v = [solution.gamu_v[-1]]
-    for index in range(1, len(wake.x)):
-        qinvu_u.append(_wake_tangential_velocity(current, wake, solution.gamu_u, index, alpha_deg=0.0))
-        qinvu_v.append(_wake_tangential_velocity(current, wake, solution.gamu_v, index, alpha_deg=90.0))
+    if len(wake.x) > 1:
+        cache = _panel_influence_cache(current)
+        strengths_u = _panel_strengths(solution.gamu_u, cache.panel_mask)
+        strengths_v = _panel_strengths(solution.gamu_v, cache.panel_mask)
+        tangential_x = -np.asarray(wake.ny[1:], dtype=float)
+        tangential_y = np.asarray(wake.nx[1:], dtype=float)
+        ux_u, uy_u = _velocity_from_strengths_batch(cache, strengths_u, wake.x[1:], wake.y[1:], alpha_deg=0.0)
+        ux_v, uy_v = _velocity_from_strengths_batch(cache, strengths_v, wake.x[1:], wake.y[1:], alpha_deg=90.0)
+        qinvu_u.extend((ux_u * tangential_x + uy_u * tangential_y).tolist())
+        qinvu_v.extend((ux_v * tangential_x + uy_v * tangential_y).tolist())
     return WakeVelocitySolution(qinvu_u=tuple(qinvu_u), qinvu_v=tuple(qinvu_v))
 
 

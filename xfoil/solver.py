@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import math
+import numpy as np
 
 from .airfoil import Airfoil
 
@@ -129,81 +130,14 @@ def _integrate_panel(
     return total * half / (2.0 * math.pi)
 
 
-def _lu_decompose(matrix: list[list[float]]) -> tuple[list[list[float]], list[int]]:
-    size = len(matrix)
-    lu = [row[:] for row in matrix]
-    pivot = [0] * size
-    scaling = [0.0] * size
-
-    for i in range(size):
-        row_max = max(abs(value) for value in lu[i])
-        if row_max <= 1e-18:
-            raise ValueError("singular system encountered in panel solve")
-        scaling[i] = 1.0 / row_max
-
-    for j in range(size):
-        for i in range(j):
-            total = lu[i][j]
-            for k in range(i):
-                total -= lu[i][k] * lu[k][j]
-            lu[i][j] = total
-
-        best = -1.0
-        imax = j
-        for i in range(j, size):
-            total = lu[i][j]
-            for k in range(j):
-                total -= lu[i][k] * lu[k][j]
-            lu[i][j] = total
-            metric = scaling[i] * abs(total)
-            if metric >= best:
-                best = metric
-                imax = i
-
-        if imax != j:
-            lu[j], lu[imax] = lu[imax], lu[j]
-            scaling[j], scaling[imax] = scaling[imax], scaling[j]
-
-        pivot[j] = imax
-        if abs(lu[j][j]) <= 1e-18:
-            raise ValueError("singular system encountered in panel solve")
-
-        if j != size - 1:
-            inv_diag = 1.0 / lu[j][j]
-            for i in range(j + 1, size):
-                lu[i][j] *= inv_diag
-
-    return lu, pivot
-
-
-def _lu_solve(lu: list[list[float]], pivot: list[int], rhs: list[float]) -> list[float]:
-    size = len(rhs)
-    solution = rhs[:]
-    ii = -1
-
-    for i in range(size):
-        ll = pivot[i]
-        total = solution[ll]
-        solution[ll] = solution[i]
-        if ii >= 0:
-            for j in range(ii, i):
-                total -= lu[i][j] * solution[j]
-        elif total != 0.0:
-            ii = i
-        solution[i] = total
-
-    for i in range(size - 1, -1, -1):
-        total = solution[i]
-        for j in range(i + 1, size):
-            total -= lu[i][j] * solution[j]
-        solution[i] = total / lu[i][i]
-
-    return solution
-
-
 def _solve_linear_system(matrix: list[list[float]], rhs: list[float]) -> list[float]:
-    lu, pivot = _lu_decompose(matrix)
-    return _lu_solve(lu, pivot, rhs)
+    coefficients = np.asarray(matrix, dtype=float)
+    values = np.asarray(rhs, dtype=float)
+    try:
+        solution = np.linalg.solve(coefficients, values)
+    except np.linalg.LinAlgError as exc:
+        raise ValueError("singular system encountered in panel solve") from exc
+    return solution.tolist()
 
 
 def _pressure_coefficients(tangential_velocity: list[float], velocity: float, mach: float = 0.0) -> list[float]:
